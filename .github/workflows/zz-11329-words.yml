@@ -1,0 +1,106 @@
+name: zz-11329-words
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'B (subsetB x words_usc 127346) or A (subsetA x head-27497 words)'
+        required: true
+      nshards:
+        description: 'total number of shards'
+        required: true
+      shard_list:
+        description: 'JSON array of shard indices'
+        required: true
+      wskip:
+        description: 'skip first N words of words_usc.txt (default 0)'
+        required: false
+      wcount:
+        description: 'words to test in A mode (default 27497)'
+        required: false
+permissions:
+  contents: write
+jobs:
+  w:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(inputs.shard_list) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: crack
+        env:
+          SH: ${{ matrix.shard }}
+          NS: ${{ inputs.nshards }}
+          MODE: ${{ inputs.mode }}
+          WSKIP: ${{ inputs.wskip }}
+          WCOUNT: ${{ inputs.wcount }}
+          GHTOK: ${{ github.token }}
+        run: |
+          set +e
+          echo "===START11329 mode=$MODE shard=$SH/$NS"
+          date -u
+          nproc
+          free -m | head -2
+          cd /tmp && mkdir -p c11329 && cd c11329
+          cp "$GITHUB_WORKSPACE/phpass_crack.c" .
+          cp "$GITHUB_WORKSPACE/words_usc.txt" .
+          if [ "$MODE" = "A" ]; then cp "$GITHUB_WORKSPACE/subsetA.tsv" target.tsv; else cp "$GITHUB_WORKSPACE/subsetB.tsv" target.tsv; fi
+          if [ "$MODE" = "B" ]; then cp words_usc.txt wfile.txt; else
+            WS=${WSKIP:-0}; WC=${WCOUNT:-27497}
+            tail -n +$((WS+1)) words_usc.txt | head -n $WC > wfile.txt
+          fi
+          wc -l wfile.txt
+          wc -l target.tsv words_usc.txt
+          gcc -O2 -include unistd.h -Wno-implicit-function-declaration -o phpass_crack phpass_crack.c -lm -lpthread
+          echo COMPILE_RC=$?
+          awk -v i=$SH -v n=$NS 'NR%n==i' target.tsv > shard.tsv
+          wc -l shard.tsv
+          T0=$(date +%s)
+          TH=$(( $(nproc) * 2 )); if [ "$TH" -lt 2 ]; then TH=2; fi
+          echo "TH=$TH"
+          timeout 3300 ./phpass_crack shard.tsv words wfile.txt 0 $TH > out.txt 2> err.txt
+          RC=$?; export RC_W=$RC
+          echo RC_W=$RC
+          tail -3 err.txt
+          echo ===HITS
+          cat hits.txt 2>/dev/null
+          T1=$(date +%s); echo ELAPSED=$((T1-T0))
+          python3 - <<'PY'
+          import os,json,re,base64,urllib.request,urllib.error
+          sh=os.environ['SH']; ns=os.environ['NS']; mode=os.environ['MODE']
+          err=open('err.txt',errors='replace').read() if os.path.exists('err.txt') else ''
+          pr=re.findall(r'progress words=(\d+)/(\d+) checks=(\d+) elapsed=(\d+)s', err)
+          done=re.search(r'DONE checks=(\d+)', err)
+          hits=[l.strip() for l in open('hits.txt',errors='replace') if l.startswith('MATCH')] if os.path.exists('hits.txt') else []
+          nusers=sum(1 for _ in open('shard.tsv',errors='replace'))
+          nwords=sum(1 for _ in open('wfile.txt',errors='replace'))
+          last=pr[-1] if pr else None
+          ws=int(os.environ.get('WSKIP') or 0)
+          res={'mode':mode,'shard':sh,'nshards':ns,'users':nusers,'words':nwords,'wskip':ws,
+           'words_done':int(last[0]) if last else None,'checks':int(done.group(1)) if done else (int(last[2]) if last else 0),
+           'elapsed_s':int(last[3]) if last else None,'complete':bool(done),'rc':os.environ.get('RC_W',''),
+           'hits':hits}
+          json.dump(res,open('res.json','w'))
+          print(json.dumps(res)[:4000])
+          tok=os.environ.get('GHTOK','')
+          repo=os.environ.get('GITHUB_REPOSITORY','')
+          branch=os.environ.get('GITHUB_REF_NAME','main')
+          path='ci11329/res_%s_%s%s.json' % (mode, sh, ('_w%d' % ws) if ws>0 else '')
+          url='https://api.github.com/repos/%s/contents/%s' % (repo, path)
+          def req(method,data=None):
+              r=urllib.request.Request(url,data=(json.dumps(data).encode() if data is not None else None),method=method)
+              r.add_header('Authorization','token '+tok); r.add_header('Accept','application/vnd.github+json'); r.add_header('Content-Type','application/json')
+              try:
+                  x=urllib.request.urlopen(r,timeout=60); return x.status,json.loads(x.read() or b'{}')
+              except urllib.error.HTTPError as e: return e.code,e.read()[:200]
+          st,d=req('GET'); sha=d.get('sha') if st==200 else None
+          body={'message':'ci11329 %s shard %s' % (mode,sh),'content':base64.b64encode(open('res.json','rb').read()).decode(),'branch':branch}
+          if sha: body['sha']=sha
+          st,d=req('PUT',body)
+          print('PUT',path,st)
+          PY
+          echo "===DONE11329 mode=$MODE shard=$SH"
+          date -u
